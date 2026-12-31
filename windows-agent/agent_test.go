@@ -154,4 +154,79 @@ func TestQRFormatAndVersion(t *testing.T) {
 		}
 		root = gfMul(root, 2)
 	}
+	for _, spec := range qrSpecsM {
+		size := spec.version*4 + 17
+		fixed := make([][]bool, size)
+		for y := 0; y < size; y++ {
+			fixed[y] = make([]bool, size)
+		}
+		markFinder := func(ox, oy int) {
+			for dy := -1; dy <= 7; dy++ {
+				for dx := -1; dx <= 7; dx++ {
+					x, y := ox+dx, oy+dy
+					if x >= 0 && x < size && y >= 0 && y < size {
+						fixed[y][x] = true
+					}
+				}
+			}
+		}
+		markFinder(0, 0)
+		markFinder(size-7, 0)
+		markFinder(0, size-7)
+		for i := 8; i < size-8; i++ {
+			fixed[6][i] = true
+			fixed[i][6] = true
+		}
+		if len(spec.align) > 0 {
+			last := len(spec.align) - 1
+			for yi, cy := range spec.align {
+				for xi, cx := range spec.align {
+					if (xi == 0 && yi == 0) || (xi == last && yi == 0) || (xi == 0 && yi == last) {
+						continue
+					}
+					for dy := -2; dy <= 2; dy++ {
+						for dx := -2; dx <= 2; dx++ {
+							fixed[cy+dy][cx+dx] = true
+						}
+					}
+				}
+			}
+		}
+		for i := 0; i <= 8; i++ {
+			fixed[8][i] = true
+			fixed[i][8] = true
+		}
+		for i := size - 8; i < size; i++ {
+			fixed[8][i] = true
+		}
+		for i := size - 7; i < size; i++ {
+			fixed[i][8] = true
+		}
+		fixed[size-8][8] = true
+		if spec.version >= 7 {
+			for i := 0; i < 18; i++ {
+				a := size - 11 + (i % 3)
+				b := i / 3
+				fixed[b][a] = true
+				fixed[a][b] = true
+			}
+		}
+		free := 0
+		for y := 0; y < size; y++ {
+			for x := 0; x < size; x++ {
+				if !fixed[y][x] {
+					free++
+				}
+			}
+		}
+		totalCW := spec.dataCW + spec.ecPerB*(spec.g1Count+spec.g2Count)
+		rem := 0
+		if spec.version >= 2 && spec.version <= 6 {
+			rem = 7
+		}
+		want := totalCW*8 + rem
+		if free != want {
+			t.Fatalf("qr v%d free=%d want=%d", spec.version, free, want)
+		}
+	}
 }
