@@ -120,16 +120,22 @@ func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken,
 					tm.mu.Lock()
 					changed := tm.url != match
 					tm.url = match
-					tm.status = "running"
 					tm.mu.Unlock()
 					if changed && tm.onURL != nil {
 						tm.onURL(match)
 					}
 				}
 			}
-			if strings.Contains(strings.ToLower(line), "registered tunnel connection") {
+			low := strings.ToLower(line)
+			if strings.Contains(low, "registered tunnel connection") {
 				tm.mu.Lock()
 				tm.status = "running"
+				tm.lastErr = ""
+				tm.mu.Unlock()
+			}
+			if strings.Contains(low, "failed to") && strings.Contains(low, "err") {
+				tm.mu.Lock()
+				tm.lastErr = line
 				tm.mu.Unlock()
 			}
 		}
@@ -172,37 +178,69 @@ func (tm *TunnelManager) Info() (url, status, lastErr string) {
 }
 
 func DetectLANIP() string {
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		skipWords := []string{"mullvad", "wireguard", "wintun", "tun", "tap", "vpn", "tailscale", "zerotier", "vethernet", "hyper-v", "vmware", "virtualbox", "bluetooth", "loopback"}
+		bestScore := -1
+		bestIP := ""
+		for _, iface := range ifaces {
+			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+				continue
+			}
+			nameLow := strings.ToLower(iface.Name)
+			skip := false
+			for _, w := range skipWords {
+				if strings.Contains(nameLow, w) {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ip := ipNet.IP.To4()
+				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+					continue
+				}
+				score := 0
+				if ip[0] == 192 && ip[1] == 168 {
+					score = 100
+				} else if ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31 {
+					score = 70
+				} else if ip[0] == 10 {
+					score = 40
+				} else {
+					continue
+				}
+				if strings.Contains(nameLow, "wi-fi") || strings.Contains(nameLow, "wifi") || strings.Contains(nameLow, "wlan") {
+					score += 20
+				} else if strings.Contains(nameLow, "ethernet") {
+					score += 15
+				}
+				if score > bestScore {
+					bestScore = score
+					bestIP = ip.String()
+				}
+			}
+		}
+		if bestIP != "" {
+			return bestIP
+		}
+	}
 	conn, err := net.Dial("udp", "8.8.8.8:80")
 	if err == nil {
 		defer func() { _ = conn.Close() }()
 		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.IP != nil && !addr.IP.IsLoopback() {
 			return addr.IP.String()
-		}
-	}
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	for _, iface := range ifaces {
-		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
-			continue
-		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip := ipNet.IP.To4()
-			if ip == nil || ip.IsLoopback() {
-				continue
-			}
-			if ip[0] == 192 || ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) {
-				return ip.String()
-			}
 		}
 	}
 	return ""
