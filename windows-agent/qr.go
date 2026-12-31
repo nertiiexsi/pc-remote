@@ -226,9 +226,10 @@ func encodeQRBytes(data []byte) ([][]bool, error) {
 	}
 
 	if len(spec.align) > 0 {
-		for _, cy := range spec.align {
-			for _, cx := range spec.align {
-				if fixed[cy][cx] {
+		lastIdx := len(spec.align) - 1
+		for yi, cy := range spec.align {
+			for xi, cx := range spec.align {
+				if (xi == 0 && yi == 0) || (xi == lastIdx && yi == 0) || (xi == 0 && yi == lastIdx) {
 					continue
 				}
 				for dy := -2; dy <= 2; dy++ {
