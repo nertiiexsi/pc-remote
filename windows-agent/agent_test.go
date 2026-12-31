@@ -9,6 +9,14 @@ import (
 	"unsafe"
 )
 
+func TestWSHandshakeAccept(t *testing.T) {
+	got := wsAcceptKey("dGhlIHNhbXBsZSBub25jZQ==")
+	want := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	if got != want {
+		t.Fatalf("ws accept=%q want=%q", got, want)
+	}
+}
+
 func TestStructSizes(t *testing.T) {
 	if unsafe.Sizeof(winInput{}) != 40 {
 		t.Fatalf("winInput size=%d want 40", unsafe.Sizeof(winInput{}))
