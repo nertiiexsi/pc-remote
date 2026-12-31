@@ -179,6 +179,16 @@ button.btn.err:hover{background:#b91c1c}
         <div class="row wrap" style="margin-top:12px">
           <button class="btn" onclick="saveGeneral()">Zapisz nazwę</button>
         </div>
+        <label style="margin-top:16px">Płynność podglądu ekranu</label>
+        <div class="row">
+          <select id="setStreamMode">
+            <option value="smooth">Płynny (30 fps, ~1190px)</option>
+            <option value="ultra">Ultra płynny (45 fps, ~1000px)</option>
+            <option value="sharp">Ostry (24 fps, ~1536px)</option>
+            <option value="client">Według ustawień z iPhone'a</option>
+          </select>
+          <button class="btn" onclick="saveStreamMode()">Zastosuj</button>
+        </div>
       </div>
       <div class="card">
         <h2>Tunel internetowy (Cloudflare)</h2>
@@ -339,6 +349,7 @@ async function refresh(){
     if(!settingsLoaded){
       settingsLoaded = true;
       document.getElementById("setDeviceName").value = d.device_name || "";
+      document.getElementById("setStreamMode").value = d.stream_mode || "smooth";
       document.getElementById("setTunnelMode").value = d.tunnel_mode || "quick";
       document.getElementById("setTunnelToken").value = d.tunnel_token || "";
       document.getElementById("setPublicUrl").value = d.public_url || "";
@@ -381,6 +392,14 @@ async function saveGeneral(){
     await apiPost("/pair/api/device",{device_name:document.getElementById("setDeviceName").value});
     settingsLoaded=false;
     toast("Zapisano nazwę");
+    refresh();
+  }catch(e){ toast(e.message); }
+}
+async function saveStreamMode(){
+  try{
+    await apiPost("/pair/api/stream",{mode:document.getElementById("setStreamMode").value});
+    settingsLoaded=false;
+    toast("Zmieniono tryb płynności ekranu");
     refresh();
   }catch(e){ toast(e.message); }
 }
