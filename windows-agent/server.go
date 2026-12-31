@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -74,6 +75,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/pair/api/disconnect", s.handleUIDisconnect)
 	mux.HandleFunc("/pair/api/autostart", s.handleUIAutoStart)
 	mux.HandleFunc("/pair/api/device", s.handleUIDevice)
+	mux.HandleFunc("/pair/api/stream", s.handleUIStream)
 	mux.HandleFunc("/pair/api/logs/clear", s.handleUILogsClear)
 	mux.HandleFunc("/pair/api/quit", s.handleUIQuit)
 	mux.HandleFunc("/ws", s.authMiddleware(s.handleWS))
@@ -329,6 +331,7 @@ func (s *Server) handleUIStatus(w http.ResponseWriter, r *http.Request) {
 		"tunnel_mode":       cfg.TunnelMode,
 		"tunnel_token":      cfg.TunnelToken,
 		"public_url":        cfg.PublicURL,
+		"stream_mode":       cfg.StreamMode,
 		"tunnel_url":        payload.U,
 		"tunnel_status":     tStatus,
 		"tunnel_error":      tErr,
@@ -470,6 +473,25 @@ func (s *Server) handleUIDevice(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleUIStream(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	var req struct {
+		Mode string `json:"mode"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	if err := s.cfg.SetStreamMode(req.Mode); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.logs.Add("info", "Tryb ekranu zmieniony na: "+s.cfg.Get().StreamMode)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleUILogsClear(w http.ResponseWriter, r *http.Request) {
 	if !s.checkLocalPostCSRF(w, r) {
 		return
@@ -515,6 +537,7 @@ type streamState struct {
 	ackAt   time.Time
 	seq     uint32
 	dirty   bool
+	ackCh   chan struct{}
 }
 
 type wsMessage struct {
@@ -572,10 +595,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	st := &streamState{
 		monitor: 0,
-		fps:     18,
-		quality: 60,
-		scale:   0.65,
+		fps:     30,
+		quality: 52,
+		scale:   0.62,
 		ackAt:   time.Now(),
+		ackCh:   make(chan struct{}, 1),
 	}
 
 	go s.streamLoop(conn, st, done)
@@ -651,6 +675,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				st.ackAt = time.Now()
 			}
 			st.mu.Unlock()
+			select {
+			case st.ackCh <- struct{}{}:
+			default:
+			}
 		case "stream":
 			st.mu.Lock()
 			st.on = msg.On
@@ -683,11 +711,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				st.ackAt = time.Now()
 			}
 			st.mu.Unlock()
+			select {
+			case st.ackCh <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
 
 func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var prevHash uint64
 	lastSent := time.Time{}
 	lastCapErrLog := time.Time{}
@@ -713,19 +747,47 @@ func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{})
 		st.mu.Unlock()
 
 		if !on {
-			time.Sleep(40 * time.Millisecond)
+			select {
+			case <-done:
+				return
+			case <-st.ackCh:
+			case <-time.After(40 * time.Millisecond):
+			}
 			continue
 		}
-		if inFlight >= 2 && ackAge < 1500*time.Millisecond {
-			time.Sleep(15 * time.Millisecond)
+
+		mode := s.cfg.Get().StreamMode
+		switch mode {
+		case "ultra":
+			fps, q, scale = 45, 44, 0.52
+		case "smooth":
+			fps, q, scale = 30, 52, 0.62
+		case "sharp":
+			fps, q, scale = 24, 72, 0.80
+		}
+
+		if inFlight >= 3 && ackAge < 1200*time.Millisecond {
+			select {
+			case <-done:
+				return
+			case <-st.ackCh:
+			case <-time.After(12 * time.Millisecond):
+			}
 			continue
+		}
+		if inFlight >= 2 && q > 36 {
+			q -= 10
 		}
 		if fps < 1 {
 			fps = 1
 		}
 		interval := time.Second / time.Duration(fps)
 		if wait := interval - time.Since(lastSent); wait > 0 {
-			time.Sleep(wait)
+			select {
+			case <-done:
+				return
+			case <-time.After(wait):
+			}
 		}
 
 		jpegBytes, w, h, hash, changed, err := s.capturer.CaptureJPEG(mon, scale, q, prevHash)
@@ -734,17 +796,17 @@ func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{})
 				s.logs.Add("error", "Błąd przechwytywania ekranu: "+err.Error())
 				lastCapErrLog = time.Now()
 			}
-			time.Sleep(120 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 		if !changed {
-			if time.Since(lastSent) < 1200*time.Millisecond {
-				time.Sleep(25 * time.Millisecond)
+			if time.Since(lastSent) < 1500*time.Millisecond {
+				time.Sleep(12 * time.Millisecond)
 				continue
 			}
 			jpegBytes, w, h, hash, _, err = s.capturer.CaptureJPEG(mon, scale, q, 0)
 			if err != nil || len(jpegBytes) == 0 {
-				time.Sleep(80 * time.Millisecond)
+				time.Sleep(60 * time.Millisecond)
 				continue
 			}
 		}
