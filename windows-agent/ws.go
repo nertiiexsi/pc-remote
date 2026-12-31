@@ -31,6 +31,11 @@ type WSConn struct {
 	dead bool
 }
 
+func wsAcceptKey(clientKey string) string {
+	sum := sha1.Sum([]byte(clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
 func upgradeWS(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 		return nil, errors.New("missing upgrade header")
@@ -47,8 +52,7 @@ func upgradeWS(w http.ResponseWriter, r *http.Request) (*WSConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0C5B11AB"))
-	accept := base64.StdEncoding.EncodeToString(sum[:])
+	accept := wsAcceptKey(key)
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
@@ -126,7 +130,7 @@ func (c *WSConn) ReadMessage() (byte, []byte, error) {
 		}
 		if opcode == wsClose {
 			_ = c.WriteFrame(wsClose, nil)
-			return wsClose, nil, io.EOF
+			return wsClose, payload, io.EOF
 		}
 		if opcode != 0 {
 			msgOpcode = opcode
@@ -173,13 +177,13 @@ func (c *WSConn) WriteFrame(opcode byte, payload []byte) error {
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(l))
 		n = 10
 	}
-	if _, err := c.conn.Write(hdr[:n]); err != nil {
-		return err
-	}
+	frame := make([]byte, n+l)
+	copy(frame, hdr[:n])
 	if l > 0 {
-		if _, err := c.conn.Write(payload); err != nil {
-			return err
-		}
+		copy(frame[n:], payload)
+	}
+	if _, err := c.conn.Write(frame); err != nil {
+		return err
 	}
 	return nil
 }
