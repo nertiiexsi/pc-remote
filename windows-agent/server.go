@@ -583,6 +583,15 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		opcode, data, err := conn.ReadMessage()
 		if err != nil {
+			code := uint16(0)
+			if len(data) >= 2 {
+				code = binary.BigEndian.Uint16(data[:2])
+			}
+			reason := ""
+			if len(data) > 2 {
+				reason = string(data[2:])
+			}
+			s.logs.Add("warn", fmt.Sprintf("WS read end (%s): op=%d code=%d reason=%q err=%v", peer, opcode, code, reason, err))
 			return
 		}
 		if opcode != wsText {
@@ -681,6 +690,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{}) {
 	var prevHash uint64
 	lastSent := time.Time{}
+	lastCapErrLog := time.Time{}
 	for {
 		select {
 		case <-done:
@@ -720,6 +730,10 @@ func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{})
 
 		jpegBytes, w, h, hash, changed, err := s.capturer.CaptureJPEG(mon, scale, q, prevHash)
 		if err != nil {
+			if time.Since(lastCapErrLog) > 3*time.Second {
+				s.logs.Add("error", "Błąd przechwytywania ekranu: "+err.Error())
+				lastCapErrLog = time.Now()
+			}
 			time.Sleep(120 * time.Millisecond)
 			continue
 		}
@@ -749,6 +763,7 @@ func (s *Server) streamLoop(conn *WSConn, st *streamState, done <-chan struct{})
 		copy(packet[12:], jpegBytes)
 
 		if err := conn.WriteBinary(packet); err != nil {
+			s.logs.Add("warn", "WS write binary err: "+err.Error())
 			return
 		}
 		lastSent = time.Now()
