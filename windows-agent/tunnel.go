@@ -23,12 +23,28 @@ type TunnelManager struct {
 	status  string
 	lastErr string
 	onURL   func(string)
+	onLog   func(string, string)
 }
 
 func NewTunnelManager(onURL func(string)) *TunnelManager {
 	return &TunnelManager{
 		status: "stopped",
 		onURL:  onURL,
+	}
+}
+
+func (tm *TunnelManager) SetLogger(fn func(string, string)) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.onLog = fn
+}
+
+func (tm *TunnelManager) emitLog(level, msg string) {
+	tm.mu.RLock()
+	fn := tm.onLog
+	tm.mu.RUnlock()
+	if fn != nil {
+		fn(level, msg)
 	}
 }
 
@@ -67,6 +83,7 @@ func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken,
 		tm.status = "missing"
 		tm.lastErr = "Brak cloudflared (zainstaluj: winget install --id Cloudflare.cloudflared)"
 		tm.mu.Unlock()
+		tm.emitLog("error", "Brak cloudflared - zainstaluj: winget install --id Cloudflare.cloudflared")
 		return err
 	}
 
@@ -124,6 +141,9 @@ func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken,
 					if changed && tm.onURL != nil {
 						tm.onURL(match)
 					}
+					if changed {
+						tm.emitLog("info", "Przydzielono adres tunelu: "+match)
+					}
 				}
 			}
 			low := strings.ToLower(line)
@@ -132,11 +152,13 @@ func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken,
 				tm.status = "running"
 				tm.lastErr = ""
 				tm.mu.Unlock()
+				tm.emitLog("ok", "Tunel Cloudflare połączony")
 			}
 			if strings.Contains(low, "failed to") && strings.Contains(low, "err") {
 				tm.mu.Lock()
 				tm.lastErr = line
 				tm.mu.Unlock()
+				tm.emitLog("error", line)
 			}
 		}
 	}
