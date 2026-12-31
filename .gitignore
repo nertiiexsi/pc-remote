@@ -1,0 +1,8 @@
+.DS_Store
+ios-app/PCRemote.xcodeproj/
+ios-app/build/
+Payload/
+*.ipa
+*.xcarchive
+windows-agent/*.exe
+windows-agent/config.json
