@@ -31,6 +31,15 @@ func TestStructSizes(t *testing.T) {
 	if unsafe.Sizeof(systemPowerStatus{}) != 12 {
 		t.Fatalf("systemPowerStatus size=%d want 12", unsafe.Sizeof(systemPowerStatus{}))
 	}
+	if unsafe.Sizeof(wndClassExW{}) != 80 {
+		t.Fatalf("wndClassExW size=%d want 80", unsafe.Sizeof(wndClassExW{}))
+	}
+	if unsafe.Sizeof(winMsg{}) != 48 {
+		t.Fatalf("winMsg size=%d want 48", unsafe.Sizeof(winMsg{}))
+	}
+	if unsafe.Sizeof(notifyIconDataW{}) != 168 {
+		t.Fatalf("notifyIconDataW size=%d want 168", unsafe.Sizeof(notifyIconDataW{}))
+	}
 }
 
 func TestLocalDirectRequestProtection(t *testing.T) {
@@ -99,6 +108,31 @@ func TestAuthAndEndpoints(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("proxied pair status=%d want 403", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/pair/api/status", nil)
+	req.RemoteAddr = "127.0.0.1:55555"
+	req.Header.Set("Cf-Connecting-Ip", "1.2.3.4")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("proxied status api=%d want 403", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/pair/api/token/reset", nil)
+	req.RemoteAddr = "127.0.0.1:55555"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("csrf missing reset status=%d want 403", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/pair/api/status", nil)
+	req.RemoteAddr = "127.0.0.1:55555"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local ui status api=%d want 200", rec.Code)
 	}
 }
 
