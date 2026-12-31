@@ -174,8 +174,10 @@ func ResolveCaptureRect(monitorIndex int) winRect {
 type ScreenCapturer struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer
-	rgba    *image.RGBA
+	yc      *image.YCbCr
 	rawBGRA []byte
+	sxLUT   []int
+	lutSrcW int
 	memDC   uintptr
 	dib     uintptr
 	oldObj  uintptr
@@ -312,7 +314,7 @@ func (sc *ScreenCapturer) CaptureJPEG(monitorIndex int, scale float64, quality i
 		}
 	}
 
-	drawCursor(sc.memDC, rect)
+	cx, cy, ch := drawCursor(sc.memDC, rect)
 
 	dstW := int(math.Round(float64(srcW) * scale))
 	dstH := int(math.Round(float64(srcH) * scale))
@@ -328,9 +330,11 @@ func (sc *ScreenCapturer) CaptureJPEG(monitorIndex int, scale float64, quality i
 	if dstH > int(srcH) {
 		dstH = int(srcH)
 	}
+	dstW &= ^1
+	dstH &= ^1
 
-	if sc.rgba == nil || sc.rgba.Bounds().Dx() != dstW || sc.rgba.Bounds().Dy() != dstH {
-		sc.rgba = image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	if sc.yc == nil || sc.yc.Rect.Dx() != dstW || sc.yc.Rect.Dy() != dstH {
+		sc.yc = image.NewYCbCr(image.Rect(0, 0, dstW, dstH), image.YCbCrSubsampleRatio420)
 	}
 
 	rawLen := int(srcW) * int(srcH) * 4
@@ -339,54 +343,73 @@ func (sc *ScreenCapturer) CaptureJPEG(monitorIndex int, scale float64, quality i
 	}
 	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&sc.rawBGRA[0])), sc.dibBits, uintptr(rawLen))
 	src := sc.rawBGRA
-	dst := sc.rgba.Pix
 	sw := int(srcW)
 	sh := int(srcH)
 	srcStride := sw * 4
 
-	if dstW == sw && dstH == sh {
-		for y := 0; y < sh; y++ {
-			rowOff := y * srcStride
-			for x := 0; x < sw; x++ {
-				si := rowOff + x*4
-				dst[si] = src[si+2]
-				dst[si+1] = src[si+1]
-				dst[si+2] = src[si]
-				dst[si+3] = 255
-			}
-		}
-	} else {
-		xRatio := float64(sw-1) / float64(dstW-1)
-		yRatio := float64(sh-1) / float64(dstH-1)
-		for y := 0; y < dstH; y++ {
-			sy := int(float64(y)*yRatio + 0.5)
-			if sy >= sh {
-				sy = sh - 1
-			}
-			sRow := sy * srcStride
-			dRow := y * dstW * 4
-			for x := 0; x < dstW; x++ {
-				sx := int(float64(x)*xRatio + 0.5)
-				if sx >= sw {
-					sx = sw - 1
-				}
-				si := sRow + sx*4
-				di := dRow + x*4
-				dst[di] = src[si+2]
-				dst[di+1] = src[si+1]
-				dst[di+2] = src[si]
-				dst[di+3] = 255
-			}
-		}
-	}
-
-	hash := sampleFrameHash(dst)
+	hash := sampleFrameHash(src, cx, cy, ch)
 	if prevHash != 0 && hash == prevHash {
 		return nil, dstW, dstH, hash, false, nil
 	}
 
+	yc := sc.yc
+	if len(sc.sxLUT) != dstW || sc.lutSrcW != sw {
+		sc.sxLUT = make([]int, dstW)
+		sc.lutSrcW = sw
+		if dstW == sw {
+			for x := 0; x < dstW; x++ {
+				sc.sxLUT[x] = x * 4
+			}
+		} else {
+			for x := 0; x < dstW; x++ {
+				sc.sxLUT[x] = ((x * sw) / dstW) * 4
+			}
+		}
+	}
+	sxLUT := sc.sxLUT
+	for y := 0; y < dstH; y++ {
+		sy := y
+		if dstH != sh {
+			sy = (y * sh) / dstH
+		}
+		sRow := sy * srcStride
+		yOff := y * yc.YStride
+		if (y & 1) == 0 {
+			cOff := (y >> 1) * yc.CStride
+			for x := 0; x < dstW; x += 2 {
+				si0 := sRow + sxLUT[x]
+				si1 := sRow + sxLUT[x+1]
+				b0, g0, r0 := int32(src[si0]), int32(src[si0+1]), int32(src[si0+2])
+				b1, g1, r1 := int32(src[si1]), int32(src[si1+1]), int32(src[si1+2])
+				yc.Y[yOff+x] = byte((19595*r0 + 38470*g0 + 7471*b0 + 1<<15) >> 16)
+				yc.Y[yOff+x+1] = byte((19595*r1 + 38470*g1 + 7471*b1 + 1<<15) >> 16)
+				ci := cOff + (x >> 1)
+				cb := (-11056*r0 - 21712*g0 + 32768*b0 + 257<<15) >> 16
+				cr := (32768*r0 - 27440*g0 - 5328*b0 + 257<<15) >> 16
+				if cb < 0 {
+					cb = 0
+				} else if cb > 255 {
+					cb = 255
+				}
+				if cr < 0 {
+					cr = 0
+				} else if cr > 255 {
+					cr = 255
+				}
+				yc.Cb[ci] = byte(cb)
+				yc.Cr[ci] = byte(cr)
+			}
+		} else {
+			for x := 0; x < dstW; x++ {
+				si := sRow + sxLUT[x]
+				b0, g0, r0 := int32(src[si]), int32(src[si+1]), int32(src[si+2])
+				yc.Y[yOff+x] = byte((19595*r0 + 38470*g0 + 7471*b0 + 1<<15) >> 16)
+			}
+		}
+	}
+
 	sc.buf.Reset()
-	if err := jpeg.Encode(&sc.buf, sc.rgba, &jpeg.Options{Quality: quality}); err != nil {
+	if err := jpeg.Encode(&sc.buf, yc, &jpeg.Options{Quality: quality}); err != nil {
 		return nil, 0, 0, 0, false, err
 	}
 	out := make([]byte, sc.buf.Len())
@@ -394,15 +417,17 @@ func (sc *ScreenCapturer) CaptureJPEG(monitorIndex int, scale float64, quality i
 	return out, dstW, dstH, hash, true, nil
 }
 
-func drawCursor(memDC uintptr, rect winRect) {
+func drawCursor(memDC uintptr, rect winRect) (int32, int32, uintptr) {
 	var ci cursorInfo
 	ci.CbSize = uint32(unsafe.Sizeof(ci))
 	r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci)))
 	if r == 0 || (ci.Flags&cursorShowing) == 0 || ci.HCursor == 0 {
-		return
+		return -1, -1, 0
 	}
-	x := ci.PtScreenPos.X - rect.Left
-	y := ci.PtScreenPos.Y - rect.Top
+	rawX := ci.PtScreenPos.X - rect.Left
+	rawY := ci.PtScreenPos.Y - rect.Top
+	x := rawX
+	y := rawY
 	var ii iconInfo
 	if ok, _, _ := procGetIconInfo.Call(ci.HCursor, uintptr(unsafe.Pointer(&ii))); ok != 0 {
 		x -= int32(ii.XHotspot)
@@ -415,18 +440,23 @@ func drawCursor(memDC uintptr, rect winRect) {
 		}
 	}
 	if x < -64 || y < -64 || x > (rect.Right-rect.Left)+64 || y > (rect.Bottom-rect.Top)+64 {
-		return
+		return rawX, rawY, ci.HCursor
 	}
 	_, _, _ = procDrawIconEx.Call(memDC, uintptr(x), uintptr(y), ci.HCursor, 0, 0, 0, 0, diNormal)
+	return rawX, rawY, ci.HCursor
 }
 
-func sampleFrameHash(pix []byte) uint64 {
+func sampleFrameHash(pix []byte, cx, cy int32, ch uintptr) uint64 {
 	var h uint64 = 14695981039346656037
+	h ^= uint64(uint32(cx)) | (uint64(uint32(cy)) << 32)
+	h *= 1099511628211
+	h ^= uint64(ch)
+	h *= 1099511628211
 	n := len(pix)
 	if n == 0 {
 		return h
 	}
-	step := n / 1024
+	step := n / 8192
 	if step < 4 {
 		step = 4
 	}
