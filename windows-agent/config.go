@@ -28,6 +28,7 @@ type Config struct {
 	TunnelMode  string     `json:"tunnel_mode"`
 	TunnelToken string     `json:"tunnel_token"`
 	PublicURL   string     `json:"public_url"`
+	StreamMode  string     `json:"stream_mode"`
 	Shortcuts   []Shortcut `json:"shortcuts"`
 }
 
@@ -84,6 +85,7 @@ func defaultConfig() Config {
 		Token:      generateToken(),
 		DeviceName: hostName,
 		TunnelMode: "quick",
+		StreamMode: "smooth",
 		Shortcuts:  defaultShortcuts(),
 	}
 }
@@ -133,6 +135,10 @@ func NewConfigStore(customPath string) (*ConfigStore, error) {
 	}
 	if cfg.TunnelMode == "" {
 		cfg.TunnelMode = "quick"
+		changed = true
+	}
+	if cfg.StreamMode == "" {
+		cfg.StreamMode = "smooth"
 		changed = true
 	}
 	if cfg.Shortcuts == nil {
@@ -210,5 +216,17 @@ func (s *ConfigStore) SetDeviceName(name string) error {
 		return nil
 	}
 	s.cfg.DeviceName = name
+	return s.saveLocked()
+}
+
+func (s *ConfigStore) SetStreamMode(mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch mode {
+	case "ultra", "smooth", "sharp", "client":
+		s.cfg.StreamMode = mode
+	default:
+		s.cfg.StreamMode = "smooth"
+	}
 	return s.saveLocked()
 }
