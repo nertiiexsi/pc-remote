@@ -1,0 +1,209 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+)
+
+var tryCloudflareRe = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
+
+type TunnelManager struct {
+	mu      sync.RWMutex
+	cmd     *exec.Cmd
+	url     string
+	status  string
+	lastErr string
+	onURL   func(string)
+}
+
+func NewTunnelManager(onURL func(string)) *TunnelManager {
+	return &TunnelManager{
+		status: "stopped",
+		onURL:  onURL,
+	}
+}
+
+func findCloudflared() (string, error) {
+	if p, err := exec.LookPath("cloudflared"); err == nil {
+		return p, nil
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		local := filepath.Join(filepath.Dir(exe), "cloudflared.exe")
+		if _, statErr := os.Stat(local); statErr == nil {
+			return local, nil
+		}
+	}
+	if _, statErr := os.Stat("cloudflared.exe"); statErr == nil {
+		abs, _ := filepath.Abs("cloudflared.exe")
+		return abs, nil
+	}
+	candidates := []string{
+		`C:\Program Files (x86)\cloudflared\cloudflared.exe`,
+		`C:\Program Files\cloudflared\cloudflared.exe`,
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c, nil
+		}
+	}
+	return "", errors.New("nie znaleziono cloudflared")
+}
+
+func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken, publicURL string) error {
+	tm.Stop()
+	bin, err := findCloudflared()
+	if err != nil {
+		tm.mu.Lock()
+		tm.status = "missing"
+		tm.lastErr = "Brak cloudflared (zainstaluj: winget install --id Cloudflare.cloudflared)"
+		tm.mu.Unlock()
+		return err
+	}
+
+	var args []string
+	if mode == "named" && strings.TrimSpace(tunnelToken) != "" {
+		args = []string{"tunnel", "--no-autoupdate", "run", "--token", strings.TrimSpace(tunnelToken)}
+	} else {
+		args = []string{"tunnel", "--no-autoupdate", "--url", localURL}
+	}
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+
+	if err := cmd.Start(); err != nil {
+		tm.mu.Lock()
+		tm.status = "error"
+		tm.lastErr = err.Error()
+		tm.mu.Unlock()
+		return err
+	}
+
+	tm.mu.Lock()
+	tm.cmd = cmd
+	tm.status = "starting"
+	tm.lastErr = ""
+	if mode == "named" && strings.TrimSpace(publicURL) != "" {
+		tm.url = strings.TrimRight(strings.TrimSpace(publicURL), "/")
+		tm.status = "running"
+	} else {
+		tm.url = ""
+	}
+	tm.mu.Unlock()
+
+	if mode == "named" && strings.TrimSpace(publicURL) != "" && tm.onURL != nil {
+		tm.onURL(strings.TrimRight(strings.TrimSpace(publicURL), "/"))
+	}
+
+	scan := func(r io.Reader) {
+		sc := bufio.NewScanner(r)
+		for sc.Scan() {
+			line := sc.Text()
+			if mode != "named" {
+				if match := tryCloudflareRe.FindString(line); match != "" {
+					tm.mu.Lock()
+					changed := tm.url != match
+					tm.url = match
+					tm.status = "running"
+					tm.mu.Unlock()
+					if changed && tm.onURL != nil {
+						tm.onURL(match)
+					}
+				}
+			}
+			if strings.Contains(strings.ToLower(line), "registered tunnel connection") {
+				tm.mu.Lock()
+				tm.status = "running"
+				tm.mu.Unlock()
+			}
+		}
+	}
+
+	go scan(stdout)
+	go scan(stderr)
+	go func() {
+		waitErr := cmd.Wait()
+		tm.mu.Lock()
+		if tm.cmd == cmd {
+			tm.cmd = nil
+			if waitErr != nil && ctx.Err() == nil {
+				tm.status = "error"
+				tm.lastErr = waitErr.Error()
+			} else {
+				tm.status = "stopped"
+			}
+		}
+		tm.mu.Unlock()
+	}()
+	return nil
+}
+
+func (tm *TunnelManager) Stop() {
+	tm.mu.Lock()
+	cmd := tm.cmd
+	tm.cmd = nil
+	tm.status = "stopped"
+	tm.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func (tm *TunnelManager) Info() (url, status, lastErr string) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	return tm.url, tm.status, tm.lastErr
+}
+
+func DetectLANIP() string {
+	conn, err := net.Dial("udp", "8.8.8.8:80")
+	if err == nil {
+		defer func() { _ = conn.Close() }()
+		if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok && addr.IP != nil && !addr.IP.IsLoopback() {
+			return addr.IP.String()
+		}
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipNet.IP.To4()
+			if ip == nil || ip.IsLoopback() {
+				continue
+			}
+			if ip[0] == 192 || ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}

@@ -1,0 +1,34 @@
+name: PCRemote
+options:
+  bundleIdPrefix: com.nertiiexsi
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+targets:
+  PCRemote:
+    type: application
+    platform: iOS
+    sources:
+      - path: PCRemote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.nertiiexsi.pcremote
+        PRODUCT_NAME: PCRemote
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        INFOPLIST_FILE: PCRemote/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
