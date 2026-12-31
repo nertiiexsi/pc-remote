@@ -202,3 +202,13 @@ func (s *ConfigStore) SetTunnel(mode, token, publicURL string) error {
 	s.cfg.PublicURL = publicURL
 	return s.saveLocked()
 }
+
+func (s *ConfigStore) SetDeviceName(name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if name == "" {
+		return nil
+	}
+	s.cfg.DeviceName = name
+	return s.saveLocked()
+}
