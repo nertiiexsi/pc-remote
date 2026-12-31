@@ -89,9 +89,9 @@ func (tm *TunnelManager) Start(ctx context.Context, mode, localURL, tunnelToken,
 
 	var args []string
 	if mode == "named" && strings.TrimSpace(tunnelToken) != "" {
-		args = []string{"tunnel", "--no-autoupdate", "run", "--token", strings.TrimSpace(tunnelToken)}
+		args = []string{"tunnel", "--no-autoupdate", "--protocol", "http2", "run", "--token", strings.TrimSpace(tunnelToken)}
 	} else {
-		args = []string{"tunnel", "--no-autoupdate", "--url", localURL}
+		args = []string{"tunnel", "--no-autoupdate", "--protocol", "http2", "--url", localURL}
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
