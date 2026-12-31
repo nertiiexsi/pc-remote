@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"math"
 	"mime"
@@ -17,7 +16,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,36 +27,55 @@ type Server struct {
 	input    *InputController
 	capturer *ScreenCapturer
 	tunnel   *TunnelManager
+	logs     *LogBuffer
 
 	clientsMu sync.Mutex
 	clients   map[*WSConn]struct{}
 
-	rateMu    sync.Mutex
-	failures  map[string][]time.Time
-	activeWS  atomic.Int64
-	lanMode   bool
-	startedAt time.Time
+	rateMu          sync.Mutex
+	failures        map[string][]time.Time
+	activeWS        atomic.Int64
+	lanMode         bool
+	listenPort      int
+	startedAt       time.Time
+	uiCSRF          string
+	onRestartTunnel func()
+	onStopTunnel    func()
+	onQuit          func()
 }
 
 func NewServer(cfg *ConfigStore, input *InputController, capturer *ScreenCapturer, tunnel *TunnelManager, lanMode bool) *Server {
 	return &Server{
-		cfg:       cfg,
-		input:     input,
-		capturer:  capturer,
-		tunnel:    tunnel,
-		clients:   make(map[*WSConn]struct{}),
-		failures:  make(map[string][]time.Time),
-		lanMode:   lanMode,
-		startedAt: time.Now(),
+		cfg:        cfg,
+		input:      input,
+		capturer:   capturer,
+		tunnel:     tunnel,
+		logs:       NewLogBuffer(120),
+		clients:    make(map[*WSConn]struct{}),
+		failures:   make(map[string][]time.Time),
+		lanMode:    lanMode,
+		listenPort: cfg.Get().Port,
+		startedAt:  time.Now(),
+		uiCSRF:     generateToken(),
 	}
 }
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/ui", s.handlePairPage)
 	mux.HandleFunc("/pair", s.handlePairPage)
-	mux.HandleFunc("/pair/tunnel", s.handlePairTunnel)
-	mux.HandleFunc("/pair/reset-token", s.handlePairResetToken)
+	mux.HandleFunc("/pair/api/status", s.handleUIStatus)
+	mux.HandleFunc("/pair/api/tunnel/restart", s.handleUITunnelRestart)
+	mux.HandleFunc("/pair/api/tunnel/stop", s.handleUITunnelStop)
+	mux.HandleFunc("/pair/api/tunnel/save", s.handleUITunnelSave)
+	mux.HandleFunc("/pair/api/token/reset", s.handleUITokenReset)
+	mux.HandleFunc("/pair/api/release", s.handleUIRelease)
+	mux.HandleFunc("/pair/api/disconnect", s.handleUIDisconnect)
+	mux.HandleFunc("/pair/api/autostart", s.handleUIAutoStart)
+	mux.HandleFunc("/pair/api/device", s.handleUIDevice)
+	mux.HandleFunc("/pair/api/logs/clear", s.handleUILogsClear)
+	mux.HandleFunc("/pair/api/quit", s.handleUIQuit)
 	mux.HandleFunc("/ws", s.authMiddleware(s.handleWS))
 	mux.HandleFunc("/api/info", s.authMiddleware(s.handleInfo))
 	mux.HandleFunc("/api/stats", s.authMiddleware(s.handleStats))
@@ -81,7 +98,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/files/open", s.authMiddleware(s.handleFileOpen))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && isLocalDirectRequest(r) {
-			http.Redirect(w, r, "/pair", http.StatusFound)
+			http.Redirect(w, r, "/ui", http.StatusFound)
 			return
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
@@ -234,7 +251,11 @@ func (s *Server) BuildPairing() (PairingPayload, string, string) {
 	lanURL := ""
 	if s.lanMode {
 		if ip := DetectLANIP(); ip != "" {
-			lanURL = fmt.Sprintf("http://%s:%d", ip, cfg.Port)
+			port := s.listenPort
+			if port <= 0 {
+				port = cfg.Port
+			}
+			lanURL = fmt.Sprintf("http://%s:%d", ip, port)
 		}
 	}
 	payload := PairingPayload{
@@ -254,173 +275,221 @@ func (s *Server) handlePairPage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "local access only"})
 		return
 	}
-	cfg := s.cfg.Get()
-	tURL, tStatus, tErr := s.tunnel.Info()
-	payload, rawJSON, pairCode := s.BuildPairing()
-	qrSVG, qrErr := RenderQRSVG(rawJSON)
-	if qrErr != nil {
-		qrSVG = "<div style='color:#ff6b6b;padding:20px'>Nie udało się wygenerować QR: " + html.EscapeString(qrErr.Error()) + "</div>"
-	}
-	statusText := "Wyłączony"
-	statusColor := "#94a3b8"
-	switch tStatus {
-	case "running":
-		statusText = "Aktywny (Internet)"
-		statusColor = "#22c55e"
-	case "starting":
-		statusText = "Łączenie..."
-		statusColor = "#f59e0b"
-	case "missing":
-		statusText = "Brak cloudflared"
-		statusColor = "#ef4444"
-	case "error":
-		statusText = "Błąd tunelu"
-		statusColor = "#ef4444"
-	}
-	netURL := payload.U
-	if netURL == "" {
-		netURL = "Oczekiwanie na adres..."
-	}
-	lanDisplay := payload.L
-	if lanDisplay == "" {
-		lanDisplay = "Tryb tylko internet (uruchom z --lan dla Wi-Fi)"
-	}
-	errHTML := ""
-	if tErr != "" {
-		errHTML = `<div class="warn">` + html.EscapeString(tErr) + `</div>`
-	}
-	quickSel := ""
-	namedSel := ""
-	if cfg.TunnelMode == "named" {
-		namedSel = "selected"
-	} else {
-		quickSel = "selected"
-	}
-	page := `<!DOCTYPE html>
-<html lang="pl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PCRemote - Parowanie</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0;background:#0b1020;color:#e5e7eb;font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:28px 18px}
-.wrap{max-width:860px;margin:0 auto;display:grid;gap:18px}
-.card{background:#121a30;border:1px solid #243154;border-radius:18px;padding:22px}
-.top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px}
-h1{margin:0;font-size:24px}
-h2{margin:0 0 12px;font-size:17px}
-.badge{padding:6px 12px;border-radius:999px;background:#1b2645;font-size:13px;font-weight:600}
-.grid{display:grid;grid-template-columns:280px 1fr;gap:22px;align-items:start}
-@media(max-width:720px){.grid{grid-template-columns:1fr}}
-.qr{background:#fff;padding:12px;border-radius:14px;width:280px;height:280px;display:flex;align-items:center;justify-content:center}
-.qr svg{width:100%;height:100%}
-label{display:block;font-size:12px;color:#94a3b8;margin:10px 0 4px}
-input,select{width:100%;padding:10px 12px;border-radius:10px;border:1px solid #2d3e6b;background:#0b1224;color:#f8fafc;font-size:13px;font-family:monospace}
-.row{display:flex;gap:8px;align-items:center}
-button{background:#3b82f6;color:#fff;border:0;border-radius:10px;padding:10px 14px;font-weight:600;cursor:pointer;font-size:13px;white-space:nowrap}
-button.sec{background:#253358}
-button.danger{background:#dc2626}
-.warn{margin-top:10px;padding:10px 12px;border-radius:10px;background:#3a1d24;border:1px solid #7f1d1d;color:#fecaca;font-size:13px}
-.muted{font-size:13px;color:#94a3b8}
-</style>
-</head>
-<body>
-<div class="wrap">
-<div class="card top">
-<div>
-<h1>PCRemote &middot; ` + html.EscapeString(cfg.DeviceName) + `</h1>
-<div class="muted">Połączone urządzenia: ` + strconv.FormatInt(s.activeWS.Load(), 10) + ` &middot; Uptime: ` + strconv.FormatInt(int64(time.Since(s.startedAt).Seconds()), 10) + ` s</div>
-</div>
-<div class="badge" style="color:` + statusColor + `">` + html.EscapeString(statusText) + `</div>
-</div>
-<div class="card grid">
-<div class="qr">` + qrSVG + `</div>
-<div>
-<h2>Zeskanuj w aplikacji na iPhonie</h2>
-<div class="muted">Ten panel działa wyłącznie lokalnie na tym komputerze. Nikomu nie pokazuj tokenu ani kodu QR.</div>
-` + errHTML + `
-<label>Adres internetowy (Cloudflare Tunnel)</label>
-<div class="row"><input id="net" readonly value="` + html.EscapeString(netURL) + `"><button onclick="copyEl('net')">Kopiuj</button></div>
-<label>Adres lokalny (Wi-Fi / LAN)</label>
-<div class="row"><input id="lan" readonly value="` + html.EscapeString(lanDisplay) + `"><button class="sec" onclick="copyEl('lan')">Kopiuj</button></div>
-<label>Token dostępu</label>
-<div class="row"><input id="tok" readonly value="` + html.EscapeString(cfg.Token) + `"><button class="sec" onclick="copyEl('tok')">Kopiuj</button></div>
-<label>Pełny kod parowania (możesz wkleić w aplikacji)</label>
-<div class="row"><input id="pair" readonly value="` + html.EscapeString(pairCode) + `"><button onclick="copyEl('pair')">Kopiuj kod</button></div>
-<div class="row" style="margin-top:14px">
-<button class="sec" onclick="location.reload()">Odśwież status</button>
-<form method="post" action="/pair/reset-token" onsubmit="return confirm('Wygenerować nowy token? Rozłączy to aktualne telefony.')">
-<button class="danger" type="submit">Resetuj token</button>
-</form>
-</div>
-</div>
-</div>
-<div class="card">
-<h2>Stały adres tunelu (opcjonalnie)</h2>
-<div class="muted">Domyślny Quick Tunnel działa bez logowania, ale zmienia adres po restarcie komputera. Jeśli masz własny Cloudflare Named Tunnel, wpisz jego dane tutaj i uruchom agenta ponownie.</div>
-<form method="post" action="/pair/tunnel">
-<label>Tryb tunelu</label>
-<select name="mode">
-<option value="quick" ` + quickSel + `>Quick Tunnel (automatyczny, darmowy)</option>
-<option value="named" ` + namedSel + `>Named Tunnel (stały adres)</option>
-</select>
-<label>Cloudflare Tunnel Token</label>
-<input name="tunnel_token" value="` + html.EscapeString(cfg.TunnelToken) + `" placeholder="eyJhIjoi...">
-<label>Stały adres publiczny</label>
-<input name="public_url" value="` + html.EscapeString(cfg.PublicURL) + `" placeholder="https://pc.twojadomena.pl">
-<div style="margin-top:12px"><button type="submit">Zapisz ustawienia tunelu</button></div>
-</form>
-</div>
-</div>
-<script>
-function copyEl(id){const el=document.getElementById(id);el.select();navigator.clipboard.writeText(el.value);}
-` + func() string {
-		if tStatus == "starting" || (tURL == "" && tStatus == "running") {
-			return "setTimeout(()=>location.reload(),2500);"
-		}
-		return ""
-	}() + `
-</script>
-</body>
-</html>`
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(page))
+	_, _ = w.Write([]byte(renderDesktopUIHTML(s.uiCSRF)))
 }
 
-func (s *Server) handlePairTunnel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) checkLocalPostCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if !isLocalDirectRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "local access only"})
+		return false
+	}
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+		return false
+	}
+	csrf := strings.TrimSpace(r.Header.Get("X-UI-CSRF"))
+	if csrf == "" || subtle.ConstantTimeCompare([]byte(csrf), []byte(s.uiCSRF)) != 1 {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid csrf token"})
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "invalid origin"})
+			return false
+		}
+		h := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
+		if h != "127.0.0.1" && h != "localhost" && h != "::1" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden origin"})
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleUIStatus(w http.ResponseWriter, r *http.Request) {
 	if !isLocalDirectRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "local access only"})
 		return
 	}
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
-		return
+	cfg := s.cfg.Get()
+	_, tStatus, tErr := s.tunnel.Info()
+	payload, rawJSON, pairCode := s.BuildPairing()
+	qrSVG, _ := RenderQRSVG(rawJSON)
+	port := s.listenPort
+	if port <= 0 {
+		port = cfg.Port
 	}
-	_ = r.ParseForm()
-	mode := r.FormValue("mode")
-	if mode != "named" {
-		mode = "quick"
-	}
-	token := strings.TrimSpace(r.FormValue("tunnel_token"))
-	pubURL := strings.TrimRight(strings.TrimSpace(r.FormValue("public_url")), "/")
-	_ = s.cfg.SetTunnel(mode, token, pubURL)
-	http.Redirect(w, r, "/pair", http.StatusSeeOther)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device_name":       cfg.DeviceName,
+		"port":              port,
+		"token":             cfg.Token,
+		"tunnel_mode":       cfg.TunnelMode,
+		"tunnel_token":      cfg.TunnelToken,
+		"public_url":        cfg.PublicURL,
+		"tunnel_url":        payload.U,
+		"tunnel_status":     tStatus,
+		"tunnel_error":      tErr,
+		"lan_url":           payload.L,
+		"pair_code":         pairCode,
+		"qr_svg":            qrSVG,
+		"connected_clients": s.activeWS.Load(),
+		"uptime_seconds":    int64(time.Since(s.startedAt).Seconds()),
+		"stats":             GetSystemStats(),
+		"auto_start":        IsAutoStartEnabled(),
+		"config_path":       s.cfg.Path(),
+		"logs":              s.logs.List(),
+	})
 }
 
-func (s *Server) handlePairResetToken(w http.ResponseWriter, r *http.Request) {
-	if !isLocalDirectRequest(r) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"error": "local access only"})
+func (s *Server) handleUITunnelRestart(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
 		return
 	}
-	if r.Method != http.MethodPost {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+	if s.onRestartTunnel != nil {
+		go s.onRestartTunnel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUITunnelStop(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
 		return
 	}
-	_, _ = s.cfg.RegenerateToken()
+	if s.onStopTunnel != nil {
+		s.onStopTunnel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUITunnelSave(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	var req struct {
+		Mode        string `json:"mode"`
+		TunnelToken string `json:"tunnel_token"`
+		PublicURL   string `json:"public_url"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	mode := "quick"
+	if req.Mode == "named" {
+		mode = "named"
+	}
+	if err := s.cfg.SetTunnel(mode, strings.TrimSpace(req.TunnelToken), strings.TrimRight(strings.TrimSpace(req.PublicURL), "/")); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.logs.Add("info", "Zapisano ustawienia tunelu ("+mode+")")
+	if s.onRestartTunnel != nil {
+		go s.onRestartTunnel()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUITokenReset(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	if _, err := s.cfg.RegenerateToken(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	s.disconnectAllClients()
-	http.Redirect(w, r, "/pair", http.StatusSeeOther)
+	s.logs.Add("warn", "Wygenerowano nowy token i rozłączono telefony")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUIRelease(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	s.input.ReleaseAll()
+	s.logs.Add("info", "Zwolniono klawisze i przyciski myszy")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUIDisconnect(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	s.disconnectAllClients()
+	s.logs.Add("warn", "Rozłączono wszystkie połączone telefony")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUIAutoStart(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	if err := SetAutoStart(req.Enabled); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.Enabled {
+		s.logs.Add("ok", "Włączono autostart z Windowsem")
+	} else {
+		s.logs.Add("info", "Wyłączono autostart z Windowsem")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUIDevice(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	var req struct {
+		DeviceName string `json:"device_name"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	name := strings.TrimSpace(req.DeviceName)
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty name"})
+		return
+	}
+	if err := s.cfg.SetDeviceName(name); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.logs.Add("info", "Zmieniono nazwę komputera na: "+name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUILogsClear(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	s.logs.Clear()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUIQuit(w http.ResponseWriter, r *http.Request) {
+	if !s.checkLocalPostCSRF(w, r) {
+		return
+	}
+	s.logs.Add("warn", "Zamykanie PCRemote...")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if s.onQuit != nil {
+		go func() {
+			time.Sleep(150 * time.Millisecond)
+			s.onQuit()
+		}()
+	}
 }
 
 func (s *Server) disconnectAllClients() {
@@ -477,6 +546,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.clients[conn] = struct{}{}
 	s.clientsMu.Unlock()
 	s.activeWS.Add(1)
+	peer := clientIP(r)
+	s.logs.Add("ok", "Połączono telefon: "+peer)
 
 	done := make(chan struct{})
 	defer func() {
@@ -487,6 +558,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		s.activeWS.Add(-1)
 		s.input.ReleaseAll()
 		conn.Close()
+		s.logs.Add("info", "Rozłączono telefon: "+peer)
 	}()
 
 	cfg := s.cfg.Get()
@@ -823,6 +895,7 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
+	s.logs.Add("warn", "Akcja zasilania z telefonu: "+req.Action)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1134,6 +1207,7 @@ func (s *Server) handleFileUpload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "upload failed"})
 		return
 	}
+	s.logs.Add("info", fmt.Sprintf("Odebrano plik z telefonu: %s (%d B)", filepath.Base(target), written))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":    true,
 		"path":  target,
